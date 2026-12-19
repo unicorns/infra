@@ -35,12 +35,12 @@ resource "kubernetes_cluster_role" "metrics" {
   rule {
     api_groups = [""]
     resources  = ["nodes"]
-    verbs      = ["get", "list", "watch"]
+    verbs      = ["list", "watch"]
   }
 
   rule {
     api_groups = [""]
-    resources  = ["nodes/proxy"]
+    resources  = ["nodes/metrics"]
     verbs      = ["get"]
   }
 }
@@ -63,6 +63,10 @@ resource "kubernetes_cluster_role_binding" "metrics" {
   }
 }
 
+locals {
+  metrics_values = file("${path.module}/metrics.yaml")
+}
+
 resource "helm_release" "metrics" {
   name       = "metrics"
   namespace  = kubernetes_namespace.observability.metadata[0].name
@@ -70,7 +74,13 @@ resource "helm_release" "metrics" {
   chart      = "victoria-metrics-single"
   version    = "0.48.0"
   atomic     = true
-  values     = [file("${path.module}/metrics.yaml")]
+  values     = [local.metrics_values]
+
+  # The chart mounts the scrape ConfigMap, but the server reads it at startup.
+  set {
+    name  = "server.podAnnotations.checksum/values"
+    value = sha256(local.metrics_values)
+  }
 
   depends_on = [kubernetes_persistent_volume_claim.data, kubernetes_cluster_role_binding.metrics]
 }
