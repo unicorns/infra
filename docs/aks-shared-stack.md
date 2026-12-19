@@ -76,26 +76,24 @@ spend and credit-runway alerts. See [Azure billing alerts](azure-billing-alerts.
    docker compose build provisioner
    ```
 
-3. Provision Azure and load its generated outputs.
+3. Provision Azure.
 
    ```sh
    docker compose run --rm provisioner ./azure/provision.py all
-   cat outputs/azure.env >> .env
    ```
 
-   The Azure provisioner writes an ignored AKS kubeconfig configured for
-   non-interactive service-principal authentication. The provisioner image
-   includes `kubelogin`; credentials remain in the `ARM_*` environment and are
-   not embedded in the kubeconfig.
+   The Azure provisioner writes an AKS kubeconfig and saves its path and the
+   public ingress IP in `outputs/azure.env`. The provisioner uses `kubelogin`
+   with credentials from the exported `ARM_*` variables.
 
 4. Provision shared Kubernetes services.
 
    ```sh
-   docker compose run --rm provisioner ./kubernetes-shared/provision.py all
+   docker compose --env-file outputs/azure.env run --rm provisioner ./kubernetes-shared/provision.py all
    ```
 
-Set `DRY_RUN=1` before these commands to plan without applying changes. GitHub
-Actions performs the same sequence.
+Run `export DRY_RUN=1` before both provisioning commands to preview changes.
+GitHub Actions plans pull requests and applies the configuration on `main`.
 
 ## Private ingress
 

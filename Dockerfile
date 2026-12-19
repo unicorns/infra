@@ -1,22 +1,9 @@
 FROM registry.k8s.io/kubectl:v1.35.7 AS kubectl
 
-# This stage is used to keep the cache valid across different systems (even when the file permissions change).
-# Use this stage as a courier to copy files from the build context to the image.
-# Derived from:
-# https://github.com/devcontainers/cli/issues/153#issuecomment-1278293424
-FROM scratch AS courier
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
-COPY --chmod=400 requirements.txt /
-
-FROM debian:bookworm-20231030-slim
-
-SHELL ["/bin/bash", "-c"]
-# We are using docker. To keep things simple we won't use venv
-ENV PIP_BREAK_SYSTEM_PACKAGES=1
-
-# Install requirements
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git jq python3-pip unzip wget \
+    && apt-get install -y --no-install-recommends ca-certificates git python3 unzip wget \
     && rm -rf /var/lib/apt/lists/*
 
 ARG TERRAFORM_VERSION=1.8.2
@@ -30,16 +17,6 @@ RUN wget --quiet "https://github.com/gruntwork-io/terragrunt/releases/download/v
     && echo "d20345f13c99decbc6018fd836c06fa6a5d4b505d19b04db1138665126df67b5 /usr/local/bin/terragrunt" | sha256sum -c - \
     && chmod +x /usr/local/bin/terragrunt
 
-# Install yq
-ARG YQ_VERSION=4.34.1
-RUN wget --quiet https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64 -O /usr/bin/yq \
-    && echo "7b0fdb1137ae8b80b79610d0046aa42e9a2a7df5eee25dc41ec81a736bb93935ec179b1763b7bcd95af6fa9409d46192f14e85384c165a7c9f70e3159e4dcbae /usr/bin/yq" | sha512sum -c - \
-    && chmod +x /usr/bin/yq
-
-# Install Python dependencies
-COPY --from=courier /requirements.txt /tmp/
-RUN python3 -m pip install -r /tmp/requirements.txt && rm /tmp/requirements.txt
-
 # Install kubectl
 COPY --from=kubectl /bin/kubectl /usr/local/bin/
 
@@ -49,22 +26,5 @@ RUN wget --quiet "https://github.com/Azure/kubelogin/releases/download/v${KUBELO
     && unzip /tmp/kubelogin.zip -d /tmp/kubelogin \
     && install -m 0755 /tmp/kubelogin/bin/linux_amd64/kubelogin /usr/local/bin/kubelogin \
     && rm -rf /tmp/kubelogin /tmp/kubelogin.zip
-
-# This tells /bin/sh to source an environment file on startup
-ENV ENV=/etc/profile
-
-# Because we're running as root, we need to set the umask to 0000
-# so that any files created by the container are writable outside
-# of the container
-RUN echo 'umask 0000' > /etc/profile.d/umask.sh
-
-# Make the root directory writable by any user
-RUN chmod 777 /root
-
-# Disable Git safe directory checks, so that we can run Git commands in mounted volumes
-RUN echo $'\n\
-[safe]\n\
-    directory = *\n\
-' >> /etc/gitconfig
 
 CMD ["sleep", "infinity"]
