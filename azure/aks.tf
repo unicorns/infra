@@ -1,10 +1,3 @@
-locals {
-  application_spot_node_labels = {
-    "unicorns.dev/workload"                 = "applications"
-    "kubernetes.azure.com/scalesetpriority" = "spot"
-  }
-}
-
 resource "azurerm_kubernetes_cluster" "shared" {
   name                = local.aks_name
   location            = azurerm_resource_group.shared.location
@@ -75,15 +68,31 @@ resource "azurerm_kubernetes_cluster" "shared" {
   }
 }
 
-resource "azurerm_kubernetes_cluster_node_pool" "spot" {
-  count = var.enable_spot_node_pool ? 1 : 0
+moved {
+  from = azurerm_kubernetes_cluster_node_pool.spot[0]
+  to   = azurerm_kubernetes_cluster_node_pool.applications["appspot"]
+}
 
-  name                  = "appspot"
+moved {
+  from = azurerm_kubernetes_cluster_node_pool.alternate_spot[0]
+  to   = azurerm_kubernetes_cluster_node_pool.applications["appspotalt"]
+}
+
+resource "azurerm_kubernetes_cluster_node_pool" "applications" {
+  for_each = var.enable_spot_node_pool ? {
+    appspot    = var.aks_spot_vm_size
+    appspotalt = var.aks_alternate_spot_vm_size
+  } : {}
+
+  name                  = each.key
   kubernetes_cluster_id = azurerm_kubernetes_cluster.shared.id
   orchestrator_version  = var.aks_kubernetes_version
-  vm_size               = var.aks_spot_vm_size
+  vm_size               = each.value
   max_pods              = 30
-  node_labels           = local.application_spot_node_labels
+  node_labels = {
+    "unicorns.dev/workload"                 = "applications"
+    "kubernetes.azure.com/scalesetpriority" = "spot"
+  }
 
   os_disk_size_gb   = 32
   os_disk_type      = "Managed"
@@ -99,32 +108,6 @@ resource "azurerm_kubernetes_cluster_node_pool" "spot" {
   auto_scaling_enabled = true
   min_count            = 0
   max_count            = 2
-}
-
-resource "azurerm_kubernetes_cluster_node_pool" "alternate_spot" {
-  count = var.enable_spot_node_pool ? 1 : 0
-
-  name                  = "appspotalt"
-  kubernetes_cluster_id = azurerm_kubernetes_cluster.shared.id
-  orchestrator_version  = var.aks_kubernetes_version
-  vm_size               = var.aks_alternate_spot_vm_size
-  max_pods              = 30
-  node_labels           = local.application_spot_node_labels
-
-  os_disk_size_gb   = 32
-  os_disk_type      = "Managed"
-  kubelet_disk_type = "OS"
-
-  priority        = "Spot"
-  eviction_policy = "Delete"
-  spot_max_price  = var.aks_spot_max_price
-  node_taints = [
-    "kubernetes.azure.com/scalesetpriority=spot:NoSchedule",
-  ]
-
-  auto_scaling_enabled = true
-  min_count            = 0
-  max_count            = 1
   node_count           = 0
 
   lifecycle {

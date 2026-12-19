@@ -28,10 +28,12 @@ The shared ingress and cluster should be reused for applications.
 Application-specific databases, disks, traffic, and log volume add to this
 baseline.
 
-The autoscaler prefers `appspot` (`Standard_D2ps_v6`, at most two nodes), then
-`appspotalt` (`Standard_D2ps_v5`, at most one node). Both sizes have two cores
-and 8 GB RAM. Empty pools can scale to zero. Alternate capacity remains in use
-while needed; applications are not restarted just to change VM generations.
+The autoscaler prefers `appspot` (`Standard_D2ps_v6`), then `appspotalt`
+(`Standard_D2ps_v5`). Each pool scales from zero to two nodes. Both sizes have
+two cores and 8 GB RAM, but a v5 node can attach four data disks and a v6 node
+can attach eight. Two v5 nodes can therefore host the disks of a full v6 node
+when applications can be split across nodes. Applications stay on the
+alternate pool while they need it.
 User application pools carry `unicorns.dev/workload=applications`.
 Applications select this label, so Spot shortages cannot move them onto the
 system node. Spot capacity can be unavailable for both sizes.
