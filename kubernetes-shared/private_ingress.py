@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -18,6 +19,7 @@ def prepare_private_ingress(kube_config_path: str):
     if missing:
         raise RuntimeError("Missing private ingress configuration: " + ", ".join(missing))
 
+    token = os.environ["CLOUDFLARE_API_TOKEN"]
     kubectl = ["kubectl", "--kubeconfig", kube_config_path]
 
     if os.environ.get("DRY_RUN"):
@@ -56,7 +58,6 @@ def prepare_private_ingress(kube_config_path: str):
             ],
             check=True,
         )
-        token = os.environ["CLOUDFLARE_API_TOKEN"]
         encoded_token = base64.b64encode(token.encode()).decode()
         secret = {
             "apiVersion": "v1",
@@ -87,4 +88,6 @@ def prepare_private_ingress(kube_config_path: str):
             detail = result.stderr.replace(token, "[redacted]").replace(encoded_token, "[redacted]")
             raise RuntimeError(f"Failed to apply Cloudflare API token Secret: {detail}")
 
-    return {name: os.environ[env_name] for name, env_name in ENV_VARS.items()}
+    variables = {name: os.environ[env_name] for name, env_name in ENV_VARS.items()}
+    variables["cloudflare_token_sha256"] = hashlib.sha256(token.encode()).hexdigest()
+    return variables

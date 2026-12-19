@@ -6,7 +6,7 @@ This repository provisions the shared platform used by applications:
   and billing-profile cost alerts
 - `kubernetes-shared`: public Traefik, private Traefik over Tailscale,
   wildcard DNS and certificate renewal, satellite admission policies,
-  kube-state-metrics, and reloader
+  kube-state-metrics, VictoriaMetrics, and VictoriaLogs
 
 Terraform Cloud stores state. Application workloads, runtime configuration, and
 release pipelines belong in their application repositories. This repository may
