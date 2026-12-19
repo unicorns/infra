@@ -130,6 +130,12 @@ ACME account and certificates on its volume. Its single replica uses Recreate
 updates so only one process writes that state. Gateway or proxy restarts can
 briefly interrupt private requests.
 
+To rotate the DNS token, update `CLOUDFLARE_API_TOKEN` in GitHub Actions and
+run the Provision workflow on `main`. The provisioner applies the Kubernetes
+Secret before Helm updates the gateway. Only the token's SHA-256 checksum
+enters the Helm values. A new checksum restarts Traefik so it reads the
+updated token. Editing the Secret directly does not restart the gateway.
+
 Proxy and node replacements retain the Tailscale Service address. Deleting
 the Kubernetes gateway Service also deletes its tailnet Service. If a Service
 is deleted outside Terraform, reapply infrastructure to recreate it and update

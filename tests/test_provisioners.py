@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import json
 import os
 import stat
@@ -246,6 +248,30 @@ class KubernetesProvisionerTests(unittest.TestCase):
         self.assertNotIn("test-token", str(secret.args))
         self.assertEqual(init.kwargs["cwd"], SHARED / "private-ingress")
         self.assertEqual(apply.args[0], ["terragrunt", "apply"])
+
+    @mock.patch("subprocess.run")
+    def test_gateway_checksum_tracks_the_applied_token_and_matches_the_plan(self, run):
+        run.return_value.returncode = 0
+        path = self.directory / "private-ingress" / "terraform.tfvars.json"
+        for token in ("first-token", "rotated-token"):
+            os.environ["CLOUDFLARE_API_TOKEN"] = token
+            os.environ["DRY_RUN"] = "1"
+            kubernetes_provision.provision("private-ingress")
+            plan = path.read_text()
+            del os.environ["DRY_RUN"]
+            kubernetes_provision.provision("private-ingress")
+            self.assertEqual(path.read_text(), plan)
+
+            secret = json.loads(run.call_args_list[-3].kwargs["input"])
+            encoded = secret["data"]["api-token"]
+            applied = base64.b64decode(encoded)
+            self.assertEqual(applied, token.encode())
+            self.assertEqual(
+                json.loads(plan)["cloudflare_token_sha256"],
+                hashlib.sha256(applied).hexdigest(),
+            )
+            self.assertNotIn(token, plan)
+            self.assertNotIn(encoded, plan)
 
     @mock.patch("subprocess.run")
     def test_failed_init_prevents_apply(self, run):

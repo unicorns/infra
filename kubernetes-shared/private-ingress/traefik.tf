@@ -32,8 +32,9 @@ resource "helm_release" "traefik" {
     image        = { tag = local.traefik_image_tag }
     deployment = {
       replicas = 1
-      annotations = {
-        "secret.reloader.stakater.com/reload" = local.cloudflare_secret
+      # Traefik reads the DNS token from its environment at startup.
+      podAnnotations = {
+        "checksum/cloudflare-api-token" = var.cloudflare_token_sha256
       }
       initContainers = [{
         name         = "acme-storage-permissions"

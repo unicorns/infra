@@ -8,6 +8,16 @@ variable "acme_email" {
   }
 }
 
+variable "cloudflare_token_sha256" {
+  type        = string
+  description = "Checksum of the Cloudflare API token supplied to Traefik"
+
+  validation {
+    condition     = can(regex("^[a-f0-9]{64}$", var.cloudflare_token_sha256))
+    error_message = "The Cloudflare token checksum must be a SHA-256 hex digest."
+  }
+}
+
 variable "cloudflare_zone_id" {
   type        = string
   description = "Cloudflare zone ID for benzhang.dev"
