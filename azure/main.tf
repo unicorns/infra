@@ -109,8 +109,13 @@ variable "key_vault_name" {
 }
 
 variable "key_vault_admin_object_ids" {
-  type    = set(string)
-  default = []
+  type     = set(string)
+  nullable = false
+
+  validation {
+    condition     = length(var.key_vault_admin_object_ids) > 0
+    error_message = "At least one Key Vault administrator object ID is required."
+  }
 }
 
 # Auth guide

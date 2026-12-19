@@ -1,39 +1,52 @@
+import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from azure import provision as azure_provision
-from common.provisioner_utils import (
-    ProvisionerTools,
-    get_terraform_output,
-    run_terragrunt,
-)
+
+SHARED = Path(__file__).resolve().parents[1] / "kubernetes-shared"
+with mock.patch.object(sys, "path", [str(SHARED), *sys.path]):
+    import provision as kubernetes_provision
+
+
+AZURE_ENV = {
+    "ARM_SUBSCRIPTION_ID": "subscription",
+    "ARM_CLIENT_ID": "client",
+    "ARM_TENANT_ID": "tenant",
+    "ARM_CLIENT_SECRET": "secret",
+    "TF_TOKEN_app_terraform_io": "terraform-token",
+    "AZURE_AKS_ADMIN_GROUP_OBJECT_IDS": "aks-first, aks-second",
+    "AZURE_KEY_VAULT_ADMIN_OBJECT_IDS": "first, second",
+}
+
+KUBERNETES_ENV = {
+    "TF_TOKEN_app_terraform_io": "token",
+    "KUBE_CONFIG": "kubeconfig",
+    "INGRESS_EXTERNAL_IP": "192.0.2.1",
+    "PRIVATE_INGRESS_ACME_EMAIL": "ops@example.com",
+    "CLOUDFLARE_ZONE_ID": "zone",
+    "CLOUDFLARE_API_TOKEN": "test-token",
+    "TAILSCALE_CLIENT_ID": "client",
+    "TAILSCALE_AUDIENCE": "audience",
+}
 
 
 class AzureProvisionerTests(unittest.TestCase):
     def test_requires_all_azure_credentials(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            with self.assertRaisesRegex(
-                RuntimeError,
-                "ARM_SUBSCRIPTION_ID/AZURE_SUBSCRIPTION_ID",
-            ):
-                azure_provision.get_tf_vars()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            self.assertRaisesRegex(RuntimeError, "ARM_SUBSCRIPTION_ID/AZURE_SUBSCRIPTION_ID"),
+        ):
+            azure_provision.get_tf_vars()
 
     def test_reads_credentials_and_admin_ids(self):
-        environment = {
-            "ARM_SUBSCRIPTION_ID": "subscription",
-            "ARM_CLIENT_ID": "client",
-            "ARM_TENANT_ID": "tenant",
-            "ARM_CLIENT_SECRET": "secret",
-            "TF_TOKEN_app_terraform_io": "terraform-token",
-            "AZURE_AKS_ADMIN_GROUP_OBJECT_IDS": "aks-first, aks-second",
-            "AZURE_KEY_VAULT_ADMIN_OBJECT_IDS": "first, second",
-        }
-
-        with mock.patch.dict(os.environ, environment, clear=True):
+        with mock.patch.dict(os.environ, AZURE_ENV, clear=True):
             self.assertEqual(
                 azure_provision.get_tf_vars(),
                 {
@@ -47,133 +60,216 @@ class AzureProvisionerTests(unittest.TestCase):
                 },
             )
 
-    def test_rejects_empty_admin_group_list(self):
-        environment = {
-            "ARM_SUBSCRIPTION_ID": "subscription",
-            "ARM_CLIENT_ID": "client",
-            "ARM_TENANT_ID": "tenant",
-            "ARM_CLIENT_SECRET": "secret",
-            "TF_TOKEN_app_terraform_io": "terraform-token",
-            "AZURE_AKS_ADMIN_GROUP_OBJECT_IDS": " , ",
-        }
+    def test_rejects_missing_or_empty_admin_ids_before_terraform(self):
+        for name in ("AZURE_AKS_ADMIN_GROUP_OBJECT_IDS", "AZURE_KEY_VAULT_ADMIN_OBJECT_IDS"):
+            for value in (None, "", " , ", "first, "):
+                environment = AZURE_ENV.copy()
+                del environment[name]
+                if value is not None:
+                    environment[name] = value
+                with (
+                    self.subTest(name=name, value=value),
+                    mock.patch.dict(os.environ, environment, clear=True),
+                    mock.patch.object(subprocess, "run") as run,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, name):
+                        azure_provision.provision()
+                    run.assert_not_called()
 
-        with mock.patch.dict(os.environ, environment, clear=True):
-            with self.assertRaisesRegex(
-                RuntimeError,
-                "AZURE_AKS_ADMIN_GROUP_OBJECT_IDS",
+    def test_terraform_plan_and_apply(self):
+        for flags, expected in [
+            ({"DRY_RUN": "1", "NO_CONFIRM": "1"}, ["plan"]),
+            ({}, ["apply"]),
+            ({"NO_CONFIRM": "1"}, ["apply", "-auto-approve"]),
+        ]:
+            with (
+                self.subTest(flags=flags),
+                tempfile.TemporaryDirectory() as directory,
+                mock.patch.dict(os.environ, AZURE_ENV | flags, clear=True),
+                mock.patch.object(azure_provision, "run_directory", return_value=Path(directory)),
+                mock.patch.object(subprocess, "run") as run,
+                mock.patch.object(subprocess, "check_output", return_value='{"output": 1}'),
+                mock.patch.object(azure_provision, "write_stack_outputs") as write_outputs,
             ):
-                azure_provision.get_tf_vars()
+                azure_provision.provision()
+                init, action = run.call_args_list
+                self.assertIn("-lockfile=readonly", init.args[0])
+                self.assertTrue(init.kwargs["check"])
+                args = action.args[0]
+                self.assertEqual(
+                    args[2:],
+                    [
+                        expected[0],
+                        "-lock-timeout=20m",
+                        f"-var-file={directory}/terraform.tfvars.json",
+                        *expected[1:],
+                    ],
+                )
+                self.assertTrue(action.kwargs["check"])
+                write_outputs.assert_called_once_with(
+                    {"output": 1}, azure_provision.PROJECT.parent / "outputs"
+                )
 
-    def test_writes_downstream_outputs(self):
+    @mock.patch.dict(os.environ, AZURE_ENV, clear=True)
+    @mock.patch("subprocess.run")
+    def test_writes_downstream_outputs(self, run):
         outputs = {
-            "aks_cluster_name": {"value": "cluster"},
-            "key_vault_name": {"value": "key-vault"},
-            "key_vault_tenant_id": {"value": "tenant"},
-            "aks_key_vault_secret_provider_client_id": {"value": "identity"},
             "ingress_static_ip": {"value": "192.0.2.1"},
             "aks_kube_config": {"value": "kubeconfig"},
         }
-
         with tempfile.TemporaryDirectory() as directory:
-            output_directory = Path(directory)
-            kubeconfig_path = output_directory / "kubeconfig"
-            env_path = output_directory / "azure.env"
-            with (
-                mock.patch.object(
-                    azure_provision,
-                    "OUTPUTS_DIR",
-                    output_directory,
-                ),
-                mock.patch.object(
-                    azure_provision,
-                    "KUBECONFIG_PATH",
-                    kubeconfig_path,
-                ),
-                mock.patch.object(azure_provision, "ENV_PATH", env_path),
-            ):
-                with (
-                    mock.patch.dict(
-                        os.environ,
-                        {
-                            "ARM_CLIENT_ID": "client",
-                            "ARM_TENANT_ID": "tenant",
-                        },
-                        clear=True,
-                    ),
-                    mock.patch.object(azure_provision.subprocess, "run") as run,
-                ):
-                    azure_provision.write_stack_outputs(outputs)
+            root = Path(directory)
+            azure_provision.write_stack_outputs(outputs, root)
+            path = root / "unicorns-aks-kubeconfig"
+            self.assertEqual(path.read_text(), "kubeconfig")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(
+                (path.stat().st_uid, path.stat().st_gid),
+                (root.stat().st_uid, root.stat().st_gid),
+            )
+            run.assert_called_once()
+            args = run.call_args.args[0]
+            self.assertEqual(args[:3], ["kubelogin", "convert-kubeconfig", "--kubeconfig"])
+            self.assertEqual(
+                args[4:], ["--login", "spn", "--client-id", "client", "--tenant-id", "tenant"]
+            )
+            self.assertTrue(run.call_args.kwargs["check"])
+            self.assertEqual(
+                (root / "azure.env").read_text().splitlines(),
+                ["INGRESS_EXTERNAL_IP=192.0.2.1", f"KUBE_CONFIG_PATH={path}"],
+            )
 
-                run.assert_called_once_with(
-                    [
-                        "kubelogin",
-                        "convert-kubeconfig",
-                        "--kubeconfig",
-                        str(kubeconfig_path),
-                        "--login",
-                        "spn",
-                        "--client-id",
-                        "client",
-                        "--tenant-id",
-                        "tenant",
-                    ],
-                    check=True,
+    @mock.patch.dict(os.environ, AZURE_ENV, clear=True)
+    @mock.patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "kubelogin"))
+    def test_failed_conversion_preserves_the_existing_kubeconfig(self, run):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "unicorns-aks-kubeconfig"
+            path.write_text("previous")
+            with self.assertRaises(subprocess.CalledProcessError):
+                azure_provision.write_stack_outputs(
+                    {
+                        "ingress_static_ip": {"value": "192.0.2.1"},
+                        "aks_kube_config": {"value": "unconverted"},
+                    },
+                    root,
                 )
-
-            self.assertEqual(kubeconfig_path.read_text(), "kubeconfig")
-            self.assertEqual(
-                stat.S_IMODE(kubeconfig_path.stat().st_mode),
-                0o600,
-            )
-            self.assertEqual(
-                (kubeconfig_path.stat().st_uid, kubeconfig_path.stat().st_gid),
-                (output_directory.stat().st_uid, output_directory.stat().st_gid),
-            )
-            self.assertEqual(
-                env_path.read_text().splitlines(),
-                [
-                    "AKS_CLUSTER_NAME=cluster",
-                    "INGRESS_EXTERNAL_IP=192.0.2.1",
-                    f"KUBE_CONFIG_PATH={kubeconfig_path.resolve()}",
-                ],
-            )
+            self.assertEqual(path.read_text(), "previous")
+            self.assertEqual(list(root.iterdir()), [path])
 
 
 class KubernetesProvisionerTests(unittest.TestCase):
-    @mock.patch("common.provisioner_utils.run_terragrunt_generic_with_project")
-    def test_terragrunt_init_keeps_lock_files_read_only(self, run_command):
-        tools = ProvisionerTools(env=mock.sentinel.environment)
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        for patch in (
+            mock.patch.object(kubernetes_provision, "run_directory", return_value=self.directory),
+            mock.patch.dict(os.environ, KUBERNETES_ENV, clear=True),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
 
-        with mock.patch.dict(os.environ, {"DRY_RUN": "1"}, clear=True):
-            run_terragrunt(tools, "system")
-
+    @mock.patch("subprocess.run")
+    def test_plan_all_checks_access_without_applying_the_secret(self, run):
+        os.environ.update(DRY_RUN="1", NO_CONFIRM="1")
+        kubernetes_provision.provision("all")
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual([args[3] for args in commands[:-2]], ["get", "auth", "auth"])
         self.assertEqual(
-            run_command.call_args_list[0].args,
-            (
-                mock.sentinel.environment,
-                "system",
-                "init",
-                ["-lockfile=readonly"],
-            ),
+            commands[-2:],
+            [
+                [
+                    "terragrunt",
+                    "run-all",
+                    "init",
+                    "--terragrunt-exclude-dir=_*",
+                    "-lockfile=readonly",
+                ],
+                ["terragrunt", "run-all", "plan", "--terragrunt-exclude-dir=_*"],
+            ],
+        )
+        self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
+        self.assertEqual(run.call_args.kwargs["cwd"], SHARED)
+        self.assertEqual(os.environ["PROV_RUN_DIR"], str(self.directory))
+        self.assertEqual(
+            os.environ["TERRAGRUNT_DOWNLOAD"], str(self.directory / ".terragrunt-cache")
+        )
+        self.assertEqual(
+            json.loads((self.directory / "terraform.tfvars.json").read_text()),
+            {
+                "kube_config_path": str(self.directory / "kubeconfig"),
+                "ingress_external_ip": "192.0.2.1",
+            },
+        )
+        self.assertEqual((self.directory / "kubeconfig").read_text(), "kubeconfig")
+        private = self.directory / "private-ingress" / "terraform.tfvars.json"
+        self.assertEqual(json.loads(private.read_text())["tailscale_audience"], "audience")
+        for path in self.directory.rglob("*.json"):
+            self.assertNotIn("test-token", path.read_text())
+
+    @mock.patch("subprocess.run")
+    def test_targeted_apply_only_prepares_the_selected_project(self, run):
+        del os.environ["CLOUDFLARE_API_TOKEN"]
+        os.environ["NO_CONFIRM"] = "true"
+        kubernetes_provision.provision("system")
+        self.assertEqual(
+            run.call_args_list,
+            [
+                mock.call(
+                    ["terragrunt", "init", "-lockfile=readonly"], cwd=SHARED / "system", check=True
+                ),
+                mock.call(
+                    ["terragrunt", "apply", "--terragrunt-non-interactive", "-auto-approve"],
+                    cwd=SHARED / "system",
+                    check=True,
+                ),
+            ],
+        )
+        self.assertFalse((self.directory / "private-ingress").exists())
+
+    @mock.patch("subprocess.run")
+    def test_missing_public_ip_stops_before_any_changes(self, run):
+        del os.environ["INGRESS_EXTERNAL_IP"]
+        with self.assertRaisesRegex(RuntimeError, "INGRESS_EXTERNAL_IP"):
+            kubernetes_provision.provision("all")
+        run.assert_not_called()
+
+    @mock.patch("subprocess.run")
+    def test_private_only_applies_namespace_and_secret_without_a_public_ip(self, run):
+        del os.environ["INGRESS_EXTERNAL_IP"]
+        run.return_value.returncode = 0
+        kubernetes_provision.provision("private-ingress")
+        namespace, secret, init, apply = run.call_args_list
+        self.assertEqual(namespace.args[0][-1], str(SHARED / "private-ingress" / "namespace.yaml"))
+        self.assertEqual(json.loads(secret.kwargs["input"])["kind"], "Secret")
+        self.assertNotIn("test-token", str(secret.args))
+        self.assertEqual(init.kwargs["cwd"], SHARED / "private-ingress")
+        self.assertEqual(apply.args[0], ["terragrunt", "apply"])
+
+    @mock.patch("subprocess.run")
+    def test_failed_init_prevents_apply(self, run):
+        run.side_effect = subprocess.CalledProcessError(1, "terragrunt")
+        with self.assertRaises(subprocess.CalledProcessError):
+            kubernetes_provision.provision("kube-state-metrics")
+        run.assert_called_once_with(
+            ["terragrunt", "init", "-lockfile=readonly"],
+            cwd=SHARED / "kube-state-metrics",
+            check=True,
         )
 
 
 class TerraformOutputTests(unittest.TestCase):
-    @mock.patch("common.provisioner_utils.run_terraform_generic")
-    def test_accepts_one_json_object_after_diagnostics(self, run_command):
-        run_command.return_value.stdout = 'diagnostic\n{"value": 1}\n'
+    def test_accepts_one_json_object_after_diagnostics(self):
+        self.assertEqual(azure_provision.parse_outputs('diagnostic\n{"value": 1}\n'), {"value": 1})
 
-        self.assertEqual(
-            get_terraform_output(mock.sentinel.environment),
-            {"value": 1},
-        )
-
-    @mock.patch("common.provisioner_utils.run_terraform_generic")
-    def test_rejects_ambiguous_json_objects(self, run_command):
-        run_command.return_value.stdout = '{"first": 1}\n{"second": 2}'
-
+    def test_rejects_ambiguous_json_objects(self):
         with self.assertRaisesRegex(RuntimeError, "exactly one JSON object"):
-            get_terraform_output(mock.sentinel.environment)
+            azure_provision.parse_outputs('{"first": 1}\n{"second": 2}')
+
+    def test_rejects_missing_output(self):
+        with self.assertRaisesRegex(RuntimeError, "missing its JSON object"):
+            azure_provision.parse_outputs("diagnostics only")
 
 
 if __name__ == "__main__":

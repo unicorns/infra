@@ -4,7 +4,6 @@ import os
 import subprocess
 from pathlib import Path
 
-
 ENV_VARS = {
     "acme_email": "PRIVATE_INGRESS_ACME_EMAIL",
     "cloudflare_zone_id": "CLOUDFLARE_ZONE_ID",
@@ -13,18 +12,13 @@ ENV_VARS = {
 }
 
 
-def get_vars(tools, project):
+def prepare_private_ingress(kube_config_path: str):
     required = [*ENV_VARS.values(), "CLOUDFLARE_API_TOKEN"]
     missing = [name for name in required if not os.environ.get(name)]
     if missing:
-        raise RuntimeError(
-            "Missing private ingress configuration: " + ", ".join(missing)
-        )
+        raise RuntimeError("Missing private ingress configuration: " + ", ".join(missing))
 
-    global_vars = json.loads(
-        (tools.env.PROV_RUN_DIR / "terraform.tfvars.json").read_text()
-    )
-    kubectl = ["kubectl", "--kubeconfig", global_vars["kube_config_path"]]
+    kubectl = ["kubectl", "--kubeconfig", kube_config_path]
 
     if os.environ.get("DRY_RUN"):
         subprocess.run(
@@ -58,7 +52,7 @@ def get_vars(tools, project):
                 "--field-manager",
                 "unicorns-infra",
                 "-f",
-                str(Path(__file__).with_name("namespace.yaml")),
+                str(Path(__file__).parent / "private-ingress" / "namespace.yaml"),
             ],
             check=True,
         )
@@ -85,13 +79,12 @@ def get_vars(tools, project):
                 "-",
             ],
             input=json.dumps(secret),
+            check=False,
             capture_output=True,
             text=True,
         )
         if result.returncode:
-            detail = result.stderr.replace(token, "[redacted]").replace(
-                encoded_token, "[redacted]"
-            )
+            detail = result.stderr.replace(token, "[redacted]").replace(encoded_token, "[redacted]")
             raise RuntimeError(f"Failed to apply Cloudflare API token Secret: {detail}")
 
     return {name: os.environ[env_name] for name, env_name in ENV_VARS.items()}
